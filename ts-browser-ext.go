@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -222,6 +223,7 @@ type host struct {
 	mu              sync.Mutex
 	watchDead       bool
 	lastNetmap      *netmap.NetworkMap
+	lastRoutes      *routeInfo
 	lastState       ipn.State
 	lastBrowseToURL string
 	ctx             context.Context // for IPN bus; canceled by cancelCtx
@@ -417,6 +419,7 @@ func (h *host) updateFromWatcher(wc *tailscale.IPNBusWatcher) bool {
 
 	if n.NetMap != nil {
 		h.lastNetmap = n.NetMap
+		h.lastRoutes = routeInfoFor(n.NetMap)
 	}
 	if n.State != nil {
 		h.lastState = *n.State
@@ -499,6 +502,7 @@ func (h *host) sendStatus() {
 	st := &status{}
 	h.mu.Lock()
 	st.Running = h.lastState == ipn.Running
+	st.Routes = h.lastRoutes
 	if nm := h.lastNetmap; nm != nil {
 		st.Tailnet = nm.Domain
 	}
@@ -571,8 +575,72 @@ type status struct {
 	Tailnet string `json:"tailnet"`
 	Error   string `json:"error,omitempty"`
 
+	// Routes tells the extension which names and IP prefixes belong to the
+	// tailnet, so it can proxy those requests and leave the rest alone.
+	Routes *routeInfo `json:"routes,omitempty"`
+
 	NeedsLogin  bool   `json:"needsLogin,omitempty"` // true if the user needs to log in
 	BrowseToURL string `json:"browseToURL"`
+}
+
+// routeInfo is the part of the network map the extension needs to recognize a
+// tailnet destination. The extension sees only a request URL, so it has to
+// decide from names and IP prefixes whether a request belongs to the tailnet.
+type routeInfo struct {
+	// MagicDNS is the tailnet's DNS domain, without trailing dot.
+	MagicDNS string `json:"magicDNS,omitempty"`
+
+	// Names are the DNS names of the nodes in the tailnet, without trailing
+	// dots.
+	Names []string `json:"names,omitempty"`
+
+	// Prefixes are the IP prefixes reachable over the tailnet: node addresses
+	// and the subnet routes advertised by subnet routers.
+	Prefixes []string `json:"prefixes,omitempty"`
+}
+
+// routeInfoFor summarizes nm as the set of destinations the tailnet serves.
+func routeInfoFor(nm *netmap.NetworkMap) *routeInfo {
+	r := &routeInfo{MagicDNS: trimDot(nm.Domain)}
+	names := make(map[string]bool)
+	prefixes := make(map[string]bool)
+
+	addName := func(n string) {
+		if n = trimDot(n); n != "" && !names[n] {
+			names[n] = true
+			r.Names = append(r.Names, n)
+		}
+	}
+	addPrefix := func(p netip.Prefix) {
+		if s := p.String(); !prefixes[s] {
+			prefixes[s] = true
+			r.Prefixes = append(r.Prefixes, s)
+		}
+	}
+
+	if nm.SelfNode.Valid() {
+		addName(nm.SelfNode.Name())
+	}
+	for _, p := range nm.GetAddresses().All() {
+		addPrefix(p)
+	}
+	for _, peer := range nm.Peers {
+		addName(peer.Name())
+		for _, p := range peer.Addresses().All() {
+			addPrefix(p)
+		}
+		// A subnet router advertises the subnets behind it as AllowedIPs.
+		for _, p := range peer.AllowedIPs().All() {
+			addPrefix(p)
+		}
+	}
+	return r
+}
+
+// trimDot removes the FQDN trailing dot that the network map uses, so names
+// match what a browser puts in a URL.
+func trimDot(s string) string {
+	return strings.TrimSuffix(s, ".")
 }
 
 func (h *host) readMessage() (*request, error) {

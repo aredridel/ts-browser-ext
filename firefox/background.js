@@ -160,6 +160,9 @@ function connectToNativeHost() {
     }
     if (message.status) {
       lastStatus = message.status;
+      if (message.status.routes) {
+        routes = message.status.routes;
+      }
     }
     maybeSendInit();
     sendPopupStatus();
@@ -168,49 +171,141 @@ function connectToNativeHost() {
 
 var lastProxyPort = 0;
 var lastStatus = {}; // last Go status
+var routes = null; // tailnet destinations, from the last Go status
 
+// setProxy starts or stops using the native host's proxy. The listener stays
+// installed and consults lastProxyPort, so a tailnet that comes and goes does
+// not churn proxy listeners.
 function setProxy(proxyPort) {
-  const handleProxyRequest = proxyHandler(proxyPort)
   if (proxyPort) {
     proxyEnabled = true;
     lastProxyPort = proxyPort;
     console.log("Enabling proxy at port: " + proxyPort);
-  } else {
-    proxyEnabled = false;
-    console.log("Disabling proxy...");
-    browser.proxy.onRequest.removeListener(handleProxyRequest)
-    browser.proxy.settings
-      .set({
-        value: {
-          mode: "direct",
-        },
-        scope: "regular",
-      })
-      .then(() => {
-        console.log("Proxy disabled.");
-      });
     return;
   }
-  browser.proxy.onRequest.addListener(handleProxyRequest, { urls: ["<all_urls>"] })
+  proxyEnabled = false;
+  lastProxyPort = 0;
+  console.log("Proxy disabled.");
+}
+
+// handleProxyRequest proxies requests for tailnet destinations and leaves every
+// other request to the browser's own proxy settings.
+function handleProxyRequest(requestInfo) {
+  if (!proxyEnabled || !lastProxyPort) {
+    return;
+  }
+  const url = new URL(requestInfo.url);
+
+  // The Tailscale web client (login and check-mode approval) is served by the
+  // native host, which is reachable only through the HTTP proxy.
+  if (url.hostname == "100.100.100.100") {
+    return { type: "http", host: "127.0.0.1", port: lastProxyPort };
+  }
+
+  if (!isTailnetHost(url.hostname)) {
+    return;
+  }
+
+  // MagicDNS names resolve only inside the tailnet, so hand the name to the
+  // SOCKS5 server instead of letting the browser resolve it.
+  return { type: "socks", host: "127.0.0.1", port: lastProxyPort, proxyDNS: true };
+}
+
+browser.proxy.onRequest.addListener(handleProxyRequest, { urls: ["<all_urls>"] });
+
+// isTailnetHost reports whether host is a destination the native host routes
+// over the tailnet: a node's DNS name, a name under the tailnet's MagicDNS
+// domain, or an address inside a prefix the tailnet routes.
+function isTailnetHost(host) {
+  if (!routes) {
+    return false;
+  }
+  host = host.toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1); // IPv6 literal, as a URL spells it
+  }
+  if (routes.names && routes.names.includes(host)) {
+    return true;
+  }
+  if (routes.magicDNS && host.endsWith("." + routes.magicDNS.toLowerCase())) {
+    return true;
+  }
+  for (const prefix of routes.prefixes || []) {
+    if (ipInPrefix(host, prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ipInPrefix reports whether address, an IPv4 or IPv6 literal, falls inside
+// prefix. Names and mismatched address families do not match.
+function ipInPrefix(address, prefix) {
+  const slash = prefix.indexOf("/");
+  const network = slash < 0 ? prefix : prefix.slice(0, slash);
+  const bits = slash < 0 ? null : Number(prefix.slice(slash + 1));
+  const addressIsIPv6 = address.includes(":");
+  if (addressIsIPv6 !== network.includes(":")) {
+    return false;
+  }
+  const a = ipToBigInt(address);
+  const n = ipToBigInt(network);
+  if (a === null || n === null) {
+    return false;
+  }
+  const width = addressIsIPv6 ? 128 : 32;
+  if (bits !== null && (bits < 0 || bits > width)) {
+    return false;
+  }
+  const shift = BigInt(width - (bits === null ? width : bits));
+  return a >> shift === n >> shift;
+}
+
+// ipToBigInt parses an IPv4 or IPv6 literal into an integer, or returns null if
+// address is not a literal.
+function ipToBigInt(address) {
+  if (address.includes(":")) {
+    return ipv6ToBigInt(address);
+  }
+  const parts = address.split(".");
+  if (parts.length !== 4) {
+    return null;
+  }
+  let n = 0n;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part) || Number(part) > 255) {
+      return null;
+    }
+    n = (n << 8n) | BigInt(Number(part));
+  }
+  return n;
+}
+
+function ipv6ToBigInt(address) {
+  const halves = address.split("::");
+  if (halves.length > 2) {
+    return null;
+  }
+  const groups = (half) => (half === "" ? [] : half.split(":"));
+  const head = groups(halves[0]);
+  const tail = halves.length === 2 ? groups(halves[1]) : [];
+  const elided = 8 - head.length - tail.length;
+  if (halves.length === 2 ? elided < 0 : elided !== 0) {
+    return null;
+  }
+  const all = head.concat(new Array(halves.length === 2 ? elided : 0).fill("0"), tail);
+  let n = 0n;
+  for (const group of all) {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) {
+      return null;
+    }
+    n = (n << 16n) | BigInt(parseInt(group, 16));
+  }
+  return n;
 }
 
 var profileID = "";
 var didInit = false;
-
-// firefox has unique behaviour where only socks proxies can handle domain resolution
-function proxyHandler(port) {
-  return function handleProxyRequest(requestInfo) {
-    const url = new URL(requestInfo.url)
-
-    // we need to use http for 100.100.100.100
-    if (url.hostname == '100.100.100.100') {
-      return { type: "http", host: "127.0.0.1", port: port };
-    }
-
-    // use socks for everything else
-    return { type: "socks", host: "127.0.0.1", port: port, proxyDNS: true, bypassList: ["localhost", "127.*"] };
-  }
-}
 
 function maybeSendInit() {
   if (!profileID || didInit || deadPort) {
