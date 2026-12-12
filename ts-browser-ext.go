@@ -29,11 +29,11 @@ import (
 	"tailscale.com/client/web"
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/proxymux"
 	"tailscale.com/net/socks5"
 	"tailscale.com/tsnet"
 	"tailscale.com/types/logger"
-	"tailscale.com/types/netmap"
 )
 
 var (
@@ -222,13 +222,14 @@ type host struct {
 
 	mu              sync.Mutex
 	watchDead       bool
-	lastNetmap      *netmap.NetworkMap
+	lastTailnet     string
 	lastRoutes      *routeInfo
 	lastState       ipn.State
 	lastBrowseToURL string
 	ctx             context.Context // for IPN bus; canceled by cancelCtx
 	cancelCtx       context.CancelFunc
 	ts              *tsnet.Server
+	lc              *tailscale.LocalClient
 	ws              *web.Server
 	ln              net.Listener
 	wantUp          bool
@@ -376,10 +377,11 @@ func (h *host) handleInit(msg *request) (ret error) {
 		return fmt.Errorf("getting local client: %w", err)
 	}
 
-	wc, err := lc.WatchIPNBus(h.ctx, ipn.NotifyInitialState|ipn.NotifyRateLimit)
+	wc, err := lc.WatchIPNBus(h.ctx, ipn.NotifyInitialState|ipn.NotifyInitialStatus|ipn.NotifyPeerChanges)
 	if err != nil {
 		return fmt.Errorf("watching IPN bus: %w", err)
 	}
+	h.lc = lc
 	go h.watchIPNBus(wc)
 
 	h.ws, err = web.NewServer(web.ServerOpts{
@@ -408,18 +410,30 @@ func (h *host) updateFromWatcher(wc *tailscale.IPNBusWatcher) bool {
 
 	defer h.sendStatus()
 
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
 	if err != nil {
-		log.Printf("watchIPNBus: %v", err)
+		h.mu.Lock()
 		h.watchDead = true
+		h.mu.Unlock()
+		log.Printf("watchIPNBus: %v", err)
 		return false
 	}
 
-	if n.NetMap != nil {
-		h.lastNetmap = n.NetMap
-		h.lastRoutes = routeInfoFor(n.NetMap)
+	// The IPN bus no longer carries the network map. A node or peer change
+	// means the set of tailnet destinations may have changed, so re-read the
+	// client status for the current one.
+	var st *ipnstate.Status
+	if n.InitialStatus != nil || n.SelfChange != nil || len(n.PeersChanged) > 0 || len(n.PeersRemoved) > 0 {
+		st, err = h.lc.Status(h.ctx)
+		if err != nil {
+			h.logf("getting status: %v", err)
+		}
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if st != nil {
+		h.lastRoutes, h.lastTailnet = routeInfoFor(st)
 	}
 	if n.State != nil {
 		h.lastState = *n.State
@@ -503,9 +517,7 @@ func (h *host) sendStatus() {
 	h.mu.Lock()
 	st.Running = h.lastState == ipn.Running
 	st.Routes = h.lastRoutes
-	if nm := h.lastNetmap; nm != nil {
-		st.Tailnet = nm.Domain
-	}
+	st.Tailnet = h.lastTailnet
 	if h.lastState == ipn.NeedsLogin {
 		st.NeedsLogin = true
 		st.BrowseToURL = h.lastBrowseToURL
@@ -599,12 +611,20 @@ type routeInfo struct {
 	Prefixes []string `json:"prefixes,omitempty"`
 }
 
-// routeInfoFor summarizes nm as the set of destinations the tailnet serves.
-func routeInfoFor(nm *netmap.NetworkMap) *routeInfo {
-	r := &routeInfo{MagicDNS: trimDot(nm.Domain)}
+// routeInfoFor summarizes st as the set of destinations the tailnet serves.
+func routeInfoFor(st *ipnstate.Status) (*routeInfo, string) {
+	r := &routeInfo{}
+	tailnet := ""
+	if ct := st.CurrentTailnet; ct != nil {
+		tailnet = trimDot(ct.MagicDNSSuffix)
+		if tailnet == "" {
+			tailnet = ct.Name
+		}
+	}
+	r.MagicDNS = tailnet
+
 	names := make(map[string]bool)
 	prefixes := make(map[string]bool)
-
 	addName := func(n string) {
 		if n = trimDot(n); n != "" && !names[n] {
 			names[n] = true
@@ -617,24 +637,33 @@ func routeInfoFor(nm *netmap.NetworkMap) *routeInfo {
 			r.Prefixes = append(r.Prefixes, s)
 		}
 	}
+	addNode := func(p *ipnstate.PeerStatus) {
+		if p == nil {
+			return
+		}
+		addName(p.DNSName)
+		for _, ip := range p.TailscaleIPs {
+			addPrefix(netip.PrefixFrom(ip, ip.BitLen()))
+		}
+		for _, p := range primaryRoutes(p) {
+			addPrefix(p)
+		}
+	}
 
-	if nm.SelfNode.Valid() {
-		addName(nm.SelfNode.Name())
+	addNode(st.Self)
+	for _, p := range st.Peer {
+		addNode(p)
 	}
-	for _, p := range nm.GetAddresses().All() {
-		addPrefix(p)
+	return r, tailnet
+}
+
+// primaryRoutes returns the subnet routes p currently routes, which are the
+// destinations behind a subnet router rather than its own addresses.
+func primaryRoutes(p *ipnstate.PeerStatus) []netip.Prefix {
+	if p.PrimaryRoutes == nil {
+		return nil
 	}
-	for _, peer := range nm.Peers {
-		addName(peer.Name())
-		for _, p := range peer.Addresses().All() {
-			addPrefix(p)
-		}
-		// A subnet router advertises the subnets behind it as AllowedIPs.
-		for _, p := range peer.AllowedIPs().All() {
-			addPrefix(p)
-		}
-	}
-	return r
+	return p.PrimaryRoutes.AsSlice()
 }
 
 // trimDot removes the FQDN trailing dot that the network map uses, so names
